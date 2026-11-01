@@ -1,0 +1,33 @@
+{
+  "name": "@codin-gg/exif",
+  "version": "1.0.0",
+  "description": "Zero-dependency isomorphic ES2026 binary image metadata inspector and lossless scrubber for JPEG, PNG, and WebP.",
+  "license": "MIT",
+  "author": "Ivo von Putzer Reibegg <ivo.putzer@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codin-gg/exif.git"
+  },
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "lint": "eslint",
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "neostandard": "^0.14.2"
+  }
+}
