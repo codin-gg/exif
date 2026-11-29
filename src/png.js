@@ -1,0 +1,338 @@
+import {
+  toBytes,
+  checkAiPrompt,
+  startsWithBytes,
+  concatBytes,
+  buildForensicReport
+} from './detect.js'
+import { parseTiff } from './tiff.js'
+
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false })
+const SIG_EXIF = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00] // "Exif\0\0"
+const MAX_INFLATE_BYTES = 4 * 1024 * 1024
+
+export const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+export const PNG_COLOR_CHUNKS = new Set([
+  'iCCP',
+  'sRGB',
+  'gAMA',
+  'cHRM',
+  'cICP',
+  'mDCv',
+  'cLLI'
+])
+
+export const PNG_DROP_CHUNKS = new Set([
+  'eXIf',
+  'tEXt',
+  'zTXt',
+  'iTXt',
+  'tIME',
+  'dSIG'
+])
+
+const CHUNK_SUMMARIES = new Map([
+  ['IHDR', 'PNG image header'],
+  ['PLTE', 'Palette table'],
+  ['tRNS', 'Transparency data'],
+  ['pHYs', 'Physical pixel dimensions'],
+  ['IDAT', 'Compressed image data'],
+  ['IEND', 'Image trailer'],
+  ['acTL', 'APNG animation control'],
+  ['fcTL', 'APNG frame control'],
+  ['fdAT', 'APNG frame data'],
+  ['eXIf', 'EXIF TIFF metadata chunk'],
+  ['tEXt', 'Uncompressed Latin-1 text metadata'],
+  ['zTXt', 'Deflate-compressed Latin-1 text metadata'],
+  ['iTXt', 'International UTF-8 text metadata'],
+  ['tIME', 'Last-modification timestamp'],
+  ['dSIG', 'Digital signature chunk'],
+  ['iCCP', 'Embedded ICC color profile'],
+  ['sRGB', 'Standard RGB color space intent'],
+  ['gAMA', 'Image gamma'],
+  ['cHRM', 'Primary chromaticities'],
+  ['cICP', 'Coding-independent code points (HDR)'],
+  ['mDCv', 'Mastering display color volume'],
+  ['cLLI', 'Content light level information']
+])
+
+function decodeLatin1 (bytes) {
+  let out = ''
+  const step = 4096
+  for (let i = 0; i < bytes.byteLength; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.byteLength))
+    out += String.fromCharCode(...slice)
+  }
+  return out
+}
+
+function readAscii4 (bytes, offset) {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  )
+}
+
+/**
+ * Inflate zlib-wrapped deflate bytes using standard DecompressionStream('deflate')
+ * with a strict 4 MB max decompressed output guard.
+ * @param {Uint8Array} compressedBytes
+ * @param {number} [maxBytes=4194304]
+ * @returns {Promise<Uint8Array | null>}
+ */
+export async function inflateDeflate (compressedBytes, maxBytes = MAX_INFLATE_BYTES) {
+  const ds = new DecompressionStream('deflate')
+  const writer = ds.writable.getWriter()
+  const reader = ds.readable.getReader()
+
+  const writePromise = (async () => {
+    try {
+      await writer.write(compressedBytes)
+      await writer.close()
+    } catch {
+      // Stream errors/cancellations are handled on the reader side
+    }
+  })()
+
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel('Max inflate output exceeded').catch(() => {})
+        await writePromise
+        return null
+      }
+      chunks.push(value)
+    }
+    await writePromise
+    return concatBytes(chunks)
+  } catch {
+    await reader.cancel().catch(() => {})
+    await writePromise
+    return null
+  }
+}
+
+function scanPngInternal (bytes) {
+  const len = bytes.byteLength
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len)
+
+  const segments = []
+  const textChunks = []
+  const pendingInflates = []
+  let orientation = null
+  let hasColorProfile = false
+  let exif = null
+  let xmp = null
+  let thumbnail = null
+  let trailingData = null
+  let hasExifLeak = false
+  let hasGpsLeak = false
+  let hasXmpLeak = false
+
+  let pos = 8
+  while (pos + 8 <= len) {
+    const chunkLen = view.getUint32(pos, false)
+    if (chunkLen > len || pos + 12 + chunkLen > len) break
+
+    const type = readAscii4(bytes, pos + 4)
+    const dataStart = pos + 8
+    const data = bytes.subarray(dataStart, dataStart + chunkLen)
+    const totalLen = 12 + chunkLen
+    const removable = PNG_DROP_CHUNKS.has(type)
+
+    segments.push({
+      kind: type,
+      offset: pos,
+      length: totalLen,
+      removable,
+      summary: CHUNK_SUMMARIES.get(type) || `PNG chunk ${type}`
+    })
+
+    pos += totalLen
+
+    if (PNG_COLOR_CHUNKS.has(type)) {
+      hasColorProfile = true
+      continue
+    }
+
+    if (type === 'eXIf') {
+      const hasPrefix = startsWithBytes(data, SIG_EXIF)
+      const tiffSlice = hasPrefix ? data.subarray(6) : data
+      const tiffBase = dataStart + (hasPrefix ? 6 : 0)
+      const parsed = parseTiff(tiffSlice, tiffBase)
+      if (parsed.valid) {
+        if (exif === null) exif = parsed.exif
+        if (orientation === null && parsed.orientation !== null) {
+          orientation = parsed.orientation
+        }
+        if (thumbnail === null && parsed.thumbnail !== null) {
+          thumbnail = parsed.thumbnail
+        }
+        if (parsed.hasGpsEntries) hasGpsLeak = true
+        if (parsed.hasNonOrientationTag || Object.keys(parsed.exif.ifd0).length === 0) {
+          hasExifLeak = true
+        }
+      } else {
+        hasExifLeak = true
+      }
+      continue
+    }
+
+    if (type === 'tEXt') {
+      const nul = data.indexOf(0)
+      if (nul !== -1) {
+        const key = decodeLatin1(data.subarray(0, nul))
+        const value = decodeLatin1(data.subarray(nul + 1))
+        textChunks.push({
+          chunkType: 'tEXt',
+          key,
+          value,
+          compressed: false,
+          isAiPrompt: checkAiPrompt(key, value)
+        })
+      }
+      continue
+    }
+
+    if (type === 'zTXt') {
+      const nul = data.indexOf(0)
+      if (nul !== -1 && nul + 2 <= data.byteLength) {
+        const key = decodeLatin1(data.subarray(0, nul))
+        const compMethod = data[nul + 1]
+        const compBytes = data.subarray(nul + 2)
+        const entry = {
+          chunkType: /** @type {'zTXt'} */ ('zTXt'),
+          key,
+          value: null,
+          compressed: true,
+          isAiPrompt: checkAiPrompt(key, null)
+        }
+        const idx = textChunks.length
+        textChunks.push(entry)
+        if (compMethod === 0) {
+          pendingInflates.push({ idx, compBytes, encoding: 'latin1' })
+        }
+      }
+      continue
+    }
+
+    if (type === 'iTXt') {
+      const nul1 = data.indexOf(0)
+      if (nul1 !== -1 && nul1 + 3 <= data.byteLength) {
+        const key = decodeLatin1(data.subarray(0, nul1))
+        const compFlag = data[nul1 + 1]
+        const compMethod = data[nul1 + 2]
+        const nul2 = data.indexOf(0, nul1 + 3)
+        const nul3 = nul2 !== -1 ? data.indexOf(0, nul2 + 1) : -1
+        if (nul3 !== -1) {
+          const textBytes = data.subarray(nul3 + 1)
+          const isXmpKey = key === 'XML:com.adobe.xmp'
+          if (isXmpKey) hasXmpLeak = true
+
+          if (compFlag === 0) {
+            const value = UTF8_DECODER.decode(textBytes)
+            if (isXmpKey && xmp === null) xmp = value
+            textChunks.push({
+              chunkType: 'iTXt',
+              key,
+              value,
+              compressed: false,
+              isAiPrompt: checkAiPrompt(key, value)
+            })
+          } else {
+            const idx = textChunks.length
+            textChunks.push({
+              chunkType: 'iTXt',
+              key,
+              value: null,
+              compressed: true,
+              isAiPrompt: checkAiPrompt(key, null)
+            })
+            if (compFlag === 1 && compMethod === 0) {
+              pendingInflates.push({ idx, compBytes: textBytes, encoding: 'utf8', isXmpKey })
+            }
+          }
+        }
+      }
+      continue
+    }
+
+    if (type === 'IEND') {
+      if (pos < len) {
+        trailingData = { offset: pos, byteLength: len - pos }
+        segments.push({
+          kind: 'TRAILING',
+          offset: pos,
+          length: len - pos,
+          removable: true,
+          summary: `Trailing post-IEND data (${len - pos} bytes)`
+        })
+      }
+      break
+    }
+  }
+
+  return {
+    state: {
+      format: /** @type {'png'} */ ('png'),
+      byteLength: len,
+      orientation,
+      hasColorProfile,
+      segments,
+      exif,
+      xmp,
+      textChunks,
+      thumbnail,
+      trailingData,
+      hasExifLeak,
+      hasGpsLeak,
+      hasXmpLeak
+    },
+    pendingInflates
+  }
+}
+
+/**
+ * Synchronously inspect a PNG container (compressed zTXt/iTXt chunks have value: null).
+ * @param {Uint8Array | ArrayBuffer} input
+ */
+export function inspectPng (input) {
+  const bytes = toBytes(input)
+  const { state } = scanPngInternal(bytes)
+  return buildForensicReport(state)
+}
+
+/**
+ * Asynchronously inspect a PNG container, inflating compressed zTXt/iTXt chunks
+ * via DecompressionStream('deflate') with a 4 MB output guard.
+ * @param {Uint8Array | ArrayBuffer} input
+ */
+export async function inspectPngAsync (input) {
+  const bytes = toBytes(input)
+  const { state, pendingInflates } = scanPngInternal(bytes)
+
+  for (const job of pendingInflates) {
+    const inflated = await inflateDeflate(job.compBytes)
+    if (inflated !== null) {
+      const text = job.encoding === 'utf8'
+        ? UTF8_DECODER.decode(inflated)
+        : decodeLatin1(inflated)
+      const chunk = state.textChunks[job.idx]
+      chunk.value = text
+      chunk.isAiPrompt = checkAiPrompt(chunk.key, text)
+      if (job.isXmpKey && state.xmp === null) {
+        state.xmp = text
+      }
+    }
+  }
+
+  return buildForensicReport(state)
+}
