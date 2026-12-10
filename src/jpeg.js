@@ -1,5 +1,11 @@
-import { toBytes, checkAiPrompt, startsWithBytes, buildForensicReport } from './detect.js'
-import { parseTiff } from './tiff.js'
+import {
+  toBytes,
+  checkAiPrompt,
+  startsWithBytes,
+  concatBytes,
+  buildForensicReport
+} from './detect.js'
+import { parseTiff, buildOrientationTiff } from './tiff.js'
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false })
 
@@ -28,6 +34,30 @@ function decodeTrimmedUtf8 (bytes) {
   let end = bytes.byteLength
   while (end > 0 && bytes[end - 1] === 0) end--
   return UTF8_DECODER.decode(bytes.subarray(0, end))
+}
+
+function buildOrientationApp1 (orientation) {
+  const tiff = buildOrientationTiff(orientation)
+  const seg = new Uint8Array(36)
+  seg[0] = 0xFF
+  seg[1] = 0xE1
+  seg[2] = 0x00
+  seg[3] = 0x22 // 34 bytes (2 length + 6 "Exif\0\0" + 26 TIFF)
+  seg.set(SIG_EXIF, 4)
+  seg.set(tiff, 10)
+  return seg
+}
+
+function buildCleanJfifSegment (payload) {
+  const clean = new Uint8Array(18)
+  clean[0] = 0xFF
+  clean[1] = 0xE0
+  clean[2] = 0x00
+  clean[3] = 0x10 // segLen = 16
+  clean.set(payload.subarray(0, 12), 4)
+  clean[16] = 0x00 // Xthumbnail = 0
+  clean[17] = 0x00 // Ythumbnail = 0
+  return clean
 }
 
 /**
@@ -372,4 +402,127 @@ export function inspectJpeg (input) {
     hasXmpLeak,
     hasIptcLeak
   })
+}
+
+/**
+ * Losslessly scrub sensitive metadata from a JPEG container while preserving
+ * compressed scan bitstreams, color profiles (optional), and display orientation (optional).
+ * @param {Uint8Array | ArrayBuffer} input
+ * @param {{ preserveOrientation?: boolean, preserveColorProfile?: boolean }} [options]
+ */
+export function scrubJpeg (input, options = {}) {
+  const { preserveOrientation = true, preserveColorProfile = true } = options
+  const bytes = toBytes(input)
+  const len = bytes.byteLength
+  const report = inspectJpeg(bytes)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len)
+
+  const orientationPreserved = (
+    preserveOrientation &&
+    report.orientation !== null &&
+    report.orientation >= 2 &&
+    report.orientation <= 8
+  )
+    ? report.orientation
+    : null
+
+  const outChunks = [bytes.subarray(0, Math.min(2, len))]
+  let firstKeptIsJfif = false
+  let colorProfilePreserved = false
+
+  let pos = 2
+  while (pos < len) {
+    if (bytes[pos] !== 0xFF) break
+    const segStart = pos
+    while (pos < len && bytes[pos] === 0xFF) pos++
+    if (pos >= len) break
+
+    const marker = bytes[pos++]
+    if (marker === 0x00) break
+
+    if (marker === 0xD9) {
+      outChunks.push(new Uint8Array([0xFF, 0xD9]))
+      break
+    }
+
+    if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+      outChunks.push(bytes.subarray(segStart, pos))
+      continue
+    }
+
+    if (pos + 2 > len) break
+    const segLen = view.getUint16(pos, false)
+    if (segLen < 2 || pos + segLen > len) break
+
+    const payloadStart = pos + 2
+    const payloadEnd = pos + segLen
+    const payload = bytes.subarray(payloadStart, payloadEnd)
+    pos = payloadEnd
+
+    if (marker === 0xDA) {
+      const scanEnd = scanEntropyData(bytes, pos)
+      outChunks.push(bytes.subarray(segStart, scanEnd))
+      pos = scanEnd
+      continue
+    }
+
+    if (marker === 0xE0) {
+      if (startsWithBytes(payload, SIG_JFIF) && payload.byteLength >= 14) {
+        const needsRewrite = segLen > 16 || payload[12] * payload[13] > 0
+        const chunk = needsRewrite
+          ? buildCleanJfifSegment(payload)
+          : bytes.subarray(segStart, payloadEnd)
+        if (outChunks.length === 1) firstKeptIsJfif = true
+        outChunks.push(chunk)
+      }
+      continue
+    }
+
+    if (marker === 0xE1) {
+      // Drop all APP1 (Exif, XMP, Extended XMP, vendor APP1)
+      continue
+    }
+
+    if (marker === 0xE2) {
+      if (preserveColorProfile && startsWithBytes(payload, SIG_ICC)) {
+        colorProfilePreserved = true
+        outChunks.push(bytes.subarray(segStart, payloadEnd))
+      }
+      continue
+    }
+
+    if (marker === 0xEE) {
+      // Keep APP14 Adobe color transform
+      outChunks.push(bytes.subarray(segStart, payloadEnd))
+      continue
+    }
+
+    if ((marker >= 0xE3 && marker <= 0xEF) || marker === 0xFE) {
+      // Drop APP3..APP13, APP15, and COM
+      continue
+    }
+
+    // Keep all frame, quantization, Huffman, and restart interval segments untouched
+    outChunks.push(bytes.subarray(segStart, payloadEnd))
+  }
+
+  if (orientationPreserved !== null) {
+    const insertIdx = firstKeptIsJfif ? 2 : 1
+    outChunks.splice(insertIdx, 0, buildOrientationApp1(orientationPreserved))
+  }
+
+  const data = concatBytes(outChunks)
+  const beforeBytes = len
+  const afterBytes = data.byteLength
+
+  return {
+    data,
+    format: /** @type {'jpeg'} */ ('jpeg'),
+    orientationPreserved,
+    colorProfilePreserved,
+    beforeBytes,
+    afterBytes,
+    removedBytes: Math.max(0, beforeBytes - afterBytes),
+    report
+  }
 }
