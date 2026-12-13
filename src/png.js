@@ -1,3 +1,4 @@
+import { crc32 } from './crc32.js'
 import {
   toBytes,
   checkAiPrompt,
@@ -5,7 +6,7 @@ import {
   concatBytes,
   buildForensicReport
 } from './detect.js'
-import { parseTiff } from './tiff.js'
+import { parseTiff, buildOrientationTiff } from './tiff.js'
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false })
 const SIG_EXIF = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00] // "Exif\0\0"
@@ -74,6 +75,20 @@ function readAscii4 (bytes, offset) {
     bytes[offset + 2],
     bytes[offset + 3]
   )
+}
+
+function buildPngExifChunk (orientation) {
+  const tiff = buildOrientationTiff(orientation)
+  const chunk = new Uint8Array(38)
+  const view = new DataView(chunk.buffer)
+  view.setUint32(0, 26, false)
+  chunk[4] = 0x65 // e
+  chunk[5] = 0x58 // X
+  chunk[6] = 0x49 // I
+  chunk[7] = 0x66 // f
+  chunk.set(tiff, 8)
+  view.setUint32(34, crc32(chunk.subarray(4, 34)), false)
+  return chunk
 }
 
 /**
@@ -335,4 +350,80 @@ export async function inspectPngAsync (input) {
   }
 
   return buildForensicReport(state)
+}
+
+/**
+ * Losslessly scrub sensitive metadata chunks from a PNG container while keeping
+ * IDAT/APNG bitstreams, color profile chunks (optional), and display orientation (optional).
+ * @param {Uint8Array | ArrayBuffer} input
+ * @param {{ preserveOrientation?: boolean, preserveColorProfile?: boolean }} [options]
+ */
+export function scrubPng (input, options = {}) {
+  const { preserveOrientation = true, preserveColorProfile = true } = options
+  const bytes = toBytes(input)
+  const len = bytes.byteLength
+  const report = inspectPng(bytes)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len)
+
+  const targetOrientation = (
+    preserveOrientation &&
+    report.orientation !== null &&
+    report.orientation >= 2 &&
+    report.orientation <= 8
+  )
+    ? report.orientation
+    : null
+
+  const outChunks = [bytes.subarray(0, Math.min(8, len))]
+  let injectedOrientation = false
+  let colorProfilePreserved = false
+
+  let pos = 8
+  while (pos + 8 <= len) {
+    const chunkLen = view.getUint32(pos, false)
+    if (chunkLen > len || pos + 12 + chunkLen > len) break
+
+    const type = readAscii4(bytes, pos + 4)
+    const totalLen = 12 + chunkLen
+    const rawChunk = bytes.subarray(pos, pos + totalLen)
+    pos += totalLen
+
+    if (PNG_DROP_CHUNKS.has(type)) {
+      continue
+    }
+
+    if (PNG_COLOR_CHUNKS.has(type)) {
+      if (preserveColorProfile) {
+        colorProfilePreserved = true
+        outChunks.push(rawChunk)
+      }
+      continue
+    }
+
+    outChunks.push(rawChunk)
+
+    if (type === 'IHDR' && targetOrientation !== null && !injectedOrientation) {
+      outChunks.push(buildPngExifChunk(targetOrientation))
+      injectedOrientation = true
+    }
+
+    if (type === 'IEND') {
+      break
+    }
+  }
+
+  const data = concatBytes(outChunks)
+  const beforeBytes = len
+  const afterBytes = data.byteLength
+
+  return {
+    data,
+    format: /** @type {'png'} */ ('png'),
+    orientationPreserved: injectedOrientation ? targetOrientation : null,
+    colorProfilePreserved,
+    beforeBytes,
+    afterBytes,
+    removedBytes: Math.max(0, beforeBytes - afterBytes),
+    report
+  }
 }
