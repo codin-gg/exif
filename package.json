@@ -1,6 +1,6 @@
 {
   "name": "@codin-gg/exif",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Zero-dependency isomorphic ES2026 binary image metadata inspector and lossless scrubber for JPEG, PNG, and WebP.",
   "license": "0BSD",
   "author": "Ivo von Putzer Reibegg <ivo.putzer@gmail.com>",
@@ -47,8 +47,8 @@
     "lint": "eslint",
     "test": "node --test \"test/*.test.js\"",
     "fuzz": "node --test \"fuzz/*.fuzz.js\"",
-    "lcov": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95 --test-coverage-functions=100 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info \"test/*.test.js\"",
-    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95 --test-coverage-functions=100 \"test/*.test.js\""
+    "lcov": "node --test --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=98 --test-coverage-functions=100 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info \"test/*.test.js\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=98 --test-coverage-functions=100 \"test/*.test.js\""
   },
   "dependencies": {},
   "devDependencies": {

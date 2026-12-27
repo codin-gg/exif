@@ -14,11 +14,11 @@ Built for browser ES modules, Web Workers, Cloudflare Workers, Deno, Bun, and No
 
 ## Key Guarantees
 
-- **Zero Runtime Dependencies:** Pure ESM with relative `./*.js` imports so `src/` can be installed via npm or vendored directly into browser modules and Web Workers without a bundler.
-- **100% Lossless Pixel & Color Preservation:** Never decodes or re-encodes compressed image scans (`SOS`, `IDAT`, `fdAT`, `VP8 `, `VP8L`, `ALPH`). Embedded ICC & HDR color profiles (`APP2` `ICC_PROFILE`, PNG `iCCP`/`sRGB`/`gAMA`/`cHRM`/`cICP`/`mDCv`/`cLLI`, WebP `ICCP`) are preserved byte-for-byte by default.
+- **Zero Runtime Dependencies & Built-in TypeScript Types:** Pure ESM with relative `./*.js` imports and bundled `src/index.d.ts` declarations so `src/` can be installed via npm or vendored directly into browser modules and Web Workers without a bundler.
+- **100% Lossless Pixel & Color Preservation:** Never decodes or re-encodes compressed image scans (`SOS`, `IDAT`, `fdAT`, `VP8 `, `VP8L`, `ALPH`). Embedded ICC & HDR color profiles (`APP2` `ICC_PROFILE`, PNG `iCCP`/`sRGB`/`gAMA`/`cHRM`/`cICP`/`mDCv`/`cLLI`, WebP `ICCP`) are preserved byte-for-byte by default, while strict PNG/WebP display-chunk allowlists drop C2PA `caBX` and unknown third-party metadata chunks.
 - **Minimal Orientation Re-Injection:** Strips rich EXIF trees and ghost thumbnails while optionally re-injecting a minimal 26-byte raw TIFF (`Orientation` `0x0112` only) when input orientation is in `2..8`.
-- **Forensic Leak Detection:** Flags GPS coordinates, `IFD1` and JFIF/JFXX ghost thumbnails, Stable Diffusion / ComfyUI / Midjourney / C2PA AI generation prompts, EXIF, XMP, IPTC (`APP13`), text chunks (`tEXt`/`zTXt`/`iTXt`/`COM`), and post-EOF trailing streams (e.g., Motion Photo MP4 payloads).
-- **Adversarial Byte Safety:** Immune to truncated headers, out-of-bounds lengths, divide-by-zero GPS rationals, cyclic IFD pointer loops (`Set` tracking + 512-entry IFD cap), and deflate bombs (4 MB max output guard in `inspectAsync`).
+- **Forensic Leak Detection:** Flags GPS coordinates (with optional heading/speed/accuracy), `IFD1` and JFIF/JFXX ghost thumbnails, Stable Diffusion / ComfyUI / Midjourney / C2PA AI prompts & JUMBF provenance (`tEXt`/`zTXt`/`iTXt`/`COM`, EXIF `UserComment`/`ImageDescription`, XMP, JPEG `APP11:JUMBF`, PNG `caBX`), extended EXIF (`HostComputer`, Windows `XP*` UTF-16LE, `OffsetTimeOriginal`, `CameraOwnerName`, `ImageUniqueID`), IPTC (`APP13`), and post-EOF trailing streams (e.g., Motion Photo MP4 payloads).
+- **Adversarial Byte Safety:** Immune to truncated headers, out-of-bounds lengths, divide-by-zero GPS rationals, cyclic IFD pointer loops (`Set` tracking + 512-entry IFD cap), and single- or multi-chunk deflate bombs (cumulative 4 MB output guard in `inspectAsync`).
 
 ## Installation
 
