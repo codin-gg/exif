@@ -45,10 +45,10 @@
   },
   "scripts": {
     "lint": "eslint",
-    "test": "node --test",
-    "fuzz": "node --test test/fuzz.test.js",
-    "lcov": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info",
-    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95"
+    "test": "node --test \"test/*.test.js\"",
+    "fuzz": "node --test \"fuzz/*.fuzz.js\"",
+    "lcov": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95 --test-coverage-functions=100 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info \"test/*.test.js\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95 --test-coverage-functions=100 \"test/*.test.js\""
   },
   "dependencies": {},
   "devDependencies": {

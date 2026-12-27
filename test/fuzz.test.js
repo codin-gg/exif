@@ -286,7 +286,7 @@ describe('Adversarial Edge Cases & 1,000+ Iteration Fuzz Suite', () => {
     assert.equal(parseTiff(buf).exif.gps, null)
   })
 
-  it('survives 1,200 random and structure-mutated Uint8Array buffers with zero uncaught exceptions', async () => {
+  it('survives deterministic mutated container smoke corpus cleanly', async () => {
     const rng = createPrng(0x20261226)
     const tiffSeed = buildFullForensicTiff()
 
@@ -326,7 +326,7 @@ describe('Adversarial Edge Cases & 1,000+ Iteration Fuzz Suite', () => {
 
     const seeds = [jpegSeed, pngSeed, webpSeed]
 
-    for (let i = 0; i < 1200; i++) {
+    for (let i = 0; i < 64; i++) {
       let candidate
       const mode = i % 4
       if (mode === 0) {
