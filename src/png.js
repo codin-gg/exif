@@ -136,11 +136,7 @@ export async function inflateDeflate (compressedBytes, maxBytes = MAX_INFLATE_BY
       if (done) break
       total += value.byteLength
       if (total > maxBytes) {
-        try {
-          await reader.cancel('Max inflate output exceeded')
-        } catch {
-          // Ignore cancellation rejection
-        }
+        try { await reader.cancel('Max inflate output exceeded') } catch {}
         await writePromise
         return null
       }
@@ -149,11 +145,7 @@ export async function inflateDeflate (compressedBytes, maxBytes = MAX_INFLATE_BY
     await writePromise
     return concatBytes(chunks)
   } catch {
-    try {
-      await reader.cancel()
-    } catch {
-      // Ignore cancellation rejection
-    }
+    try { await reader.cancel() } catch {}
     await writePromise
     return null
   }
