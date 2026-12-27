@@ -1,6 +1,7 @@
 import {
   toBytes,
   startsWithBytes,
+  detectJumbfC2pa,
   concatBytes,
   buildForensicReport
 } from './detect.js'
@@ -8,6 +9,15 @@ import { parseTiff, buildOrientationTiff } from './tiff.js'
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false })
 const SIG_EXIF = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00] // "Exif\0\0"
+
+export const WEBP_SAFE_CHUNKS = new Set([
+  'VP8X',
+  'VP8 ',
+  'VP8L',
+  'ALPH',
+  'ANIM',
+  'ANMF'
+])
 
 const WEBP_SUMMARIES = new Map([
   ['VP8X', 'Extended WebP features & canvas header'],
@@ -79,6 +89,7 @@ export function inspectWebp (input) {
   let hasExifLeak = false
   let hasGpsLeak = false
   let hasXmpLeak = false
+  let hasAiLeak = false
 
   const riffSize = len >= 8 ? view.getUint32(4, true) : 0
   const riffEnd = 8 + riffSize
@@ -98,7 +109,7 @@ export function inspectWebp (input) {
     const totalLen = Math.min(walkEnd - pos, 8 + chunkSize + pad)
     const dataStart = pos + 8
     const data = bytes.subarray(dataStart, dataStart + chunkSize)
-    const removable = fourcc === 'EXIF' || fourcc === 'XMP ' || fourcc === 'XMP\0'
+    const removable = !WEBP_SAFE_CHUNKS.has(fourcc) && fourcc !== 'ICCP'
 
     segments.push({
       kind: fourcc,
@@ -142,6 +153,12 @@ export function inspectWebp (input) {
       const xml = decodeTrimmedUtf8(data)
       xmp = xmp === null ? xml : `${xmp}\n${xml}`
       hasXmpLeak = true
+      continue
+    }
+
+    if (removable) {
+      const { isC2pa } = detectJumbfC2pa(data)
+      if (isC2pa) hasAiLeak = true
     }
   }
 
@@ -168,13 +185,14 @@ export function inspectWebp (input) {
     trailingData,
     hasExifLeak,
     hasGpsLeak,
-    hasXmpLeak
+    hasXmpLeak,
+    hasAiLeak
   })
 }
 
 /**
- * Losslessly scrub EXIF/XMP/trailing metadata from a RIFF/WebP container,
- * rewriting VP8X feature flags and riffSize while keeping VP8/VP8L/ALPH/ANIM bitstreams intact.
+ * Losslessly scrub EXIF/XMP/unknown RIFF chunks and trailing metadata from a RIFF/WebP container,
+ * rewriting VP8X feature flags and riffSize while keeping RFC 9649 VP8/VP8L/ALPH/ANIM bitstreams intact.
  * @param {Uint8Array | ArrayBuffer} input
  * @param {{ preserveOrientation?: boolean, preserveColorProfile?: boolean }} [options]
  */
@@ -190,6 +208,7 @@ export function scrubWebp (input, options = {}) {
 
   const parsedChunks = []
   let hasVp8x = false
+  let hasIccp = false
   let pos = 12
   while (pos + 8 <= walkEnd) {
     const fourcc = readAscii4(bytes, pos)
@@ -197,12 +216,14 @@ export function scrubWebp (input, options = {}) {
     if (chunkSize > walkEnd || pos + 8 + chunkSize > walkEnd) break
 
     if (fourcc === 'VP8X' && chunkSize >= 10) hasVp8x = true
+    if (fourcc === 'ICCP') hasIccp = true
     parsedChunks.push({ fourcc, chunkSize, start: pos })
 
     const pad = chunkSize & 1
     pos += Math.min(walkEnd - pos, 8 + chunkSize + pad)
   }
 
+  const willKeepIccp = Boolean(preserveColorProfile && hasIccp)
   const reinjectOrientation = Boolean(
     preserveOrientation &&
     hasVp8x &&
@@ -218,15 +239,16 @@ export function scrubWebp (input, options = {}) {
   let colorProfilePreserved = false
 
   for (const ch of parsedChunks) {
-    if (ch.fourcc === 'EXIF' || ch.fourcc === 'XMP ' || ch.fourcc === 'XMP\0') {
-      continue
-    }
-
     if (ch.fourcc === 'ICCP') {
-      if (preserveColorProfile) {
+      if (willKeepIccp) {
         colorProfilePreserved = true
         outChunks.push(copyAlignedRiffChunk(bytes, ch.start, ch.chunkSize))
       }
+      continue
+    }
+
+    if (!WEBP_SAFE_CHUNKS.has(ch.fourcc)) {
+      // Drop EXIF, XMP, C2PA/JUMBF, and any non-standard RIFF metadata chunks
       continue
     }
 
@@ -234,8 +256,8 @@ export function scrubWebp (input, options = {}) {
       const vp8xCopy = copyAlignedRiffChunk(bytes, ch.start, ch.chunkSize).slice()
       let flags = vp8xCopy[8]
       flags &= ~0x04 // Clear XMP flag always
-      if (!preserveColorProfile) {
-        flags &= ~0x20 // Clear ICCP flag when ICCP is dropped
+      if (!willKeepIccp) {
+        flags &= ~0x20 // Clear ICCP flag when ICCP is dropped or absent
       }
       if (reinjectOrientation) {
         flags |= 0x08 // Set EXIF flag for minimal orientation chunk

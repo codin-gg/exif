@@ -2,6 +2,7 @@ import {
   toBytes,
   checkAiPrompt,
   startsWithBytes,
+  detectJumbfC2pa,
   concatBytes,
   buildForensicReport
 } from './detect.js'
@@ -61,8 +62,8 @@ function buildCleanJfifSegment (payload) {
 }
 
 /**
- * Scan entropy-coded JPEG SOS data starting at `startPos`, returning the byte offset
- * where the scan ends (either at the next top-level `0xFF <marker>` or EOF).
+ * Scan entropy-coded JPEG SOS data starting at `startPos` using native `Uint8Array.indexOf(0xFF)`,
+ * returning the byte offset where the scan ends (either at the next top-level `0xFF <marker>` or EOF).
  * @param {Uint8Array} bytes
  * @param {number} startPos
  * @returns {number}
@@ -71,11 +72,9 @@ export function scanEntropyData (bytes, startPos) {
   let pos = startPos
   const len = bytes.byteLength
   while (pos < len) {
-    if (bytes[pos] !== 0xFF) {
-      pos++
-      continue
-    }
-    const ffStart = pos
+    const ffStart = bytes.indexOf(0xFF, pos)
+    if (ffStart === -1) return len
+    pos = ffStart + 1
     while (pos < len && bytes[pos] === 0xFF) pos++
     if (pos >= len) return len
     const next = bytes[pos]
@@ -110,6 +109,7 @@ export function inspectJpeg (input) {
   let hasGhostThumbLeak = false
   let hasXmpLeak = false
   let hasIptcLeak = false
+  let hasAiLeak = false
 
   if (len >= 2 && bytes[0] === 0xFF && bytes[1] === 0xD8) {
     segments.push({
@@ -189,14 +189,19 @@ export function inspectJpeg (input) {
 
     if (marker === 0xE0) {
       if (startsWithBytes(payload, SIG_JFIF)) {
-        const hasRgbThumb = segLen > 16 || (payload.byteLength >= 14 && payload[12] * payload[13] > 0)
+        const isShortMalformed = payload.byteLength < 14
+        const hasRgbThumb = !isShortMalformed && (segLen > 16 || payload[12] * payload[13] > 0)
         if (hasRgbThumb) hasGhostThumbLeak = true
         segments.push({
           kind: 'APP0:JFIF',
           offset: segStart,
           length: totalSegLen,
-          removable: hasRgbThumb,
-          summary: hasRgbThumb ? 'JFIF header with embedded RGB thumbnail' : 'JFIF header'
+          removable: isShortMalformed || hasRgbThumb,
+          summary: isShortMalformed
+            ? 'Malformed short JFIF header'
+            : hasRgbThumb
+              ? 'JFIF header with embedded RGB thumbnail'
+              : 'JFIF header'
         })
       } else if (startsWithBytes(payload, SIG_JFXX)) {
         hasGhostThumbLeak = true
@@ -319,6 +324,23 @@ export function inspectJpeg (input) {
       continue
     }
 
+    if (marker === 0xEB) {
+      const { isJumbf, isC2pa } = detectJumbfC2pa(payload)
+      if (isC2pa) hasAiLeak = true
+      segments.push({
+        kind: isJumbf ? 'APP11:JUMBF' : 'APP11',
+        offset: segStart,
+        length: totalSegLen,
+        removable: true,
+        summary: isC2pa
+          ? 'C2PA Content Credentials JUMBF manifest'
+          : isJumbf
+            ? 'JPEG XT JUMBF metadata box'
+            : 'Application segment APP11'
+      })
+      continue
+    }
+
     if (marker === 0xED) {
       hasIptcLeak = true
       segments.push({
@@ -400,7 +422,8 @@ export function inspectJpeg (input) {
     hasGpsLeak,
     hasGhostThumbLeak,
     hasXmpLeak,
-    hasIptcLeak
+    hasIptcLeak,
+    hasAiLeak
   })
 }
 
@@ -498,7 +521,7 @@ export function scrubJpeg (input, options = {}) {
     }
 
     if ((marker >= 0xE3 && marker <= 0xEF) || marker === 0xFE) {
-      // Drop APP3..APP13, APP15, and COM
+      // Drop APP3..APP13 (including APP11 JUMBF/C2PA), APP15, and COM
       continue
     }
 

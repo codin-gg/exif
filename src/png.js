@@ -3,6 +3,7 @@ import {
   toBytes,
   checkAiPrompt,
   startsWithBytes,
+  detectJumbfC2pa,
   concatBytes,
   buildForensicReport
 } from './detect.js'
@@ -24,13 +25,20 @@ export const PNG_COLOR_CHUNKS = new Set([
   'cLLI'
 ])
 
-export const PNG_DROP_CHUNKS = new Set([
-  'eXIf',
-  'tEXt',
-  'zTXt',
-  'iTXt',
-  'tIME',
-  'dSIG'
+export const PNG_SAFE_CHUNKS = new Set([
+  'IHDR',
+  'PLTE',
+  'tRNS',
+  'pHYs',
+  'bKGD',
+  'sBIT',
+  'hIST',
+  'sPLT',
+  'acTL',
+  'fcTL',
+  'fdAT',
+  'IDAT',
+  'IEND'
 ])
 
 const CHUNK_SUMMARIES = new Map([
@@ -38,6 +46,10 @@ const CHUNK_SUMMARIES = new Map([
   ['PLTE', 'Palette table'],
   ['tRNS', 'Transparency data'],
   ['pHYs', 'Physical pixel dimensions'],
+  ['bKGD', 'Default background color'],
+  ['sBIT', 'Significant bits per sample'],
+  ['hIST', 'Palette histogram'],
+  ['sPLT', 'Suggested palette'],
   ['IDAT', 'Compressed image data'],
   ['IEND', 'Image trailer'],
   ['acTL', 'APNG animation control'],
@@ -49,6 +61,7 @@ const CHUNK_SUMMARIES = new Map([
   ['iTXt', 'International UTF-8 text metadata'],
   ['tIME', 'Last-modification timestamp'],
   ['dSIG', 'Digital signature chunk'],
+  ['caBX', 'C2PA / JUMBF Content Credentials chunk'],
   ['iCCP', 'Embedded ICC color profile'],
   ['sRGB', 'Standard RGB color space intent'],
   ['gAMA', 'Image gamma'],
@@ -93,12 +106,15 @@ function buildPngExifChunk (orientation) {
 
 /**
  * Inflate zlib-wrapped deflate bytes using standard DecompressionStream('deflate')
- * with a strict 4 MB max decompressed output guard.
+ * with a strict max decompressed output guard.
  * @param {Uint8Array} compressedBytes
  * @param {number} [maxBytes=4194304]
  * @returns {Promise<Uint8Array | null>}
  */
 export async function inflateDeflate (compressedBytes, maxBytes = MAX_INFLATE_BYTES) {
+  if (typeof DecompressionStream !== 'function' || maxBytes <= 0) {
+    return null
+  }
   const ds = new DecompressionStream('deflate')
   const writer = ds.writable.getWriter()
   const reader = ds.readable.getReader()
@@ -120,7 +136,11 @@ export async function inflateDeflate (compressedBytes, maxBytes = MAX_INFLATE_BY
       if (done) break
       total += value.byteLength
       if (total > maxBytes) {
-        await reader.cancel('Max inflate output exceeded').catch(() => {})
+        try {
+          await reader.cancel('Max inflate output exceeded')
+        } catch {
+          // Ignore cancellation rejection
+        }
         await writePromise
         return null
       }
@@ -129,7 +149,11 @@ export async function inflateDeflate (compressedBytes, maxBytes = MAX_INFLATE_BY
     await writePromise
     return concatBytes(chunks)
   } catch {
-    await reader.cancel().catch(() => {})
+    try {
+      await reader.cancel()
+    } catch {
+      // Ignore cancellation rejection
+    }
     await writePromise
     return null
   }
@@ -151,6 +175,8 @@ function scanPngInternal (bytes) {
   let hasExifLeak = false
   let hasGpsLeak = false
   let hasXmpLeak = false
+  let hasTextLeak = false
+  let hasAiLeak = false
 
   let pos = 8
   while (pos + 8 <= len) {
@@ -161,7 +187,8 @@ function scanPngInternal (bytes) {
     const dataStart = pos + 8
     const data = bytes.subarray(dataStart, dataStart + chunkLen)
     const totalLen = 12 + chunkLen
-    const removable = PNG_DROP_CHUNKS.has(type)
+    const isColorChunk = PNG_COLOR_CHUNKS.has(type)
+    const removable = !PNG_SAFE_CHUNKS.has(type) && !isColorChunk
 
     segments.push({
       kind: type,
@@ -173,7 +200,7 @@ function scanPngInternal (bytes) {
 
     pos += totalLen
 
-    if (PNG_COLOR_CHUNKS.has(type)) {
+    if (isColorChunk) {
       hasColorProfile = true
       continue
     }
@@ -202,6 +229,7 @@ function scanPngInternal (bytes) {
     }
 
     if (type === 'tEXt') {
+      hasTextLeak = true
       const nul = data.indexOf(0)
       if (nul !== -1) {
         const key = decodeLatin1(data.subarray(0, nul))
@@ -218,6 +246,7 @@ function scanPngInternal (bytes) {
     }
 
     if (type === 'zTXt') {
+      hasTextLeak = true
       const nul = data.indexOf(0)
       if (nul !== -1 && nul + 2 <= data.byteLength) {
         const key = decodeLatin1(data.subarray(0, nul))
@@ -240,6 +269,7 @@ function scanPngInternal (bytes) {
     }
 
     if (type === 'iTXt') {
+      hasTextLeak = true
       const nul1 = data.indexOf(0)
       if (nul1 !== -1 && nul1 + 3 <= data.byteLength) {
         const key = decodeLatin1(data.subarray(0, nul1))
@@ -293,6 +323,11 @@ function scanPngInternal (bytes) {
       }
       break
     }
+
+    if (removable) {
+      const { isC2pa } = detectJumbfC2pa(data)
+      if (isC2pa) hasAiLeak = true
+    }
   }
 
   return {
@@ -309,7 +344,9 @@ function scanPngInternal (bytes) {
       trailingData,
       hasExifLeak,
       hasGpsLeak,
-      hasXmpLeak
+      hasXmpLeak,
+      hasTextLeak,
+      hasAiLeak
     },
     pendingInflates
   }
@@ -327,16 +364,18 @@ export function inspectPng (input) {
 
 /**
  * Asynchronously inspect a PNG container, inflating compressed zTXt/iTXt chunks
- * via DecompressionStream('deflate') with a 4 MB output guard.
+ * via DecompressionStream('deflate') with a cumulative 4 MB output guard.
  * @param {Uint8Array | ArrayBuffer} input
  */
 export async function inspectPngAsync (input) {
   const bytes = toBytes(input)
   const { state, pendingInflates } = scanPngInternal(bytes)
 
+  let remainingBudget = MAX_INFLATE_BYTES
   for (const job of pendingInflates) {
-    const inflated = await inflateDeflate(job.compBytes)
+    const inflated = await inflateDeflate(job.compBytes, remainingBudget)
     if (inflated !== null) {
+      remainingBudget -= inflated.byteLength
       const text = job.encoding === 'utf8'
         ? UTF8_DECODER.decode(inflated)
         : decodeLatin1(inflated)
@@ -353,8 +392,8 @@ export async function inspectPngAsync (input) {
 }
 
 /**
- * Losslessly scrub sensitive metadata chunks from a PNG container while keeping
- * IDAT/APNG bitstreams, color profile chunks (optional), and display orientation (optional).
+ * Losslessly scrub non-display ancillary metadata chunks from a PNG container while keeping
+ * safe display/APNG bitstreams, color profile chunks (optional), and display orientation (optional).
  * @param {Uint8Array | ArrayBuffer} input
  * @param {{ preserveOrientation?: boolean, preserveColorProfile?: boolean }} [options]
  */
@@ -388,15 +427,16 @@ export function scrubPng (input, options = {}) {
     const rawChunk = bytes.subarray(pos, pos + totalLen)
     pos += totalLen
 
-    if (PNG_DROP_CHUNKS.has(type)) {
-      continue
-    }
-
     if (PNG_COLOR_CHUNKS.has(type)) {
       if (preserveColorProfile) {
         colorProfilePreserved = true
         outChunks.push(rawChunk)
       }
+      continue
+    }
+
+    if (!PNG_SAFE_CHUNKS.has(type)) {
+      // Drop all metadata and unknown ancillary chunks (eXIf, tEXt, zTXt, iTXt, tIME, dSIG, caBX, etc.)
       continue
     }
 

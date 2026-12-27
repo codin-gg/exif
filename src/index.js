@@ -20,6 +20,9 @@ import { inspectWebp, scrubWebp } from './webp.js'
  * @property {number} lon
  * @property {number | null} altitude
  * @property {string | null} timestamp
+ * @property {number} [direction]
+ * @property {number} [speed]
+ * @property {number} [hPositioningError]
  *
  * @typedef {Object} ForensicReport
  * @property {ImageFormat} format
@@ -47,6 +50,22 @@ const LEAK_VIOLATION_MESSAGES = {
   trailing: 'Trailing data beyond container EOF detected'
 }
 
+const ALREADY_FLAGGED_SEGMENT_KINDS = new Set([
+  'APP1:EXIF',
+  'eXIf',
+  'EXIF',
+  'TRAILING',
+  'APP1:XMP',
+  'XMP ',
+  'XMP\0',
+  'APP13:IPTC',
+  'COM',
+  'tEXt',
+  'zTXt',
+  'iTXt',
+  'APP0:JFXX'
+])
+
 export { crc32, detectFormat }
 
 /**
@@ -65,7 +84,7 @@ export function inspect (input) {
 
 /**
  * Asynchronously inspect binary image metadata, inflating compressed PNG zTXt/iTXt chunks
- * via standard DecompressionStream('deflate') with a 4 MB max output guard.
+ * via standard DecompressionStream('deflate') with a cumulative 4 MB max output guard.
  * @param {Uint8Array | ArrayBuffer} input
  * @returns {Promise<ForensicReport>}
  */
@@ -94,7 +113,7 @@ export function scrub (input, options = {}) {
 }
 
 /**
- * Re-inspect an image buffer and verify zero sensitive metadata remains.
+ * Re-inspect an image buffer and verify zero sensitive or removable metadata remains.
  * @param {Uint8Array | ArrayBuffer} input
  * @param {{ allowOrientationOnly?: boolean }} [options]
  * @returns {{ clean: boolean, violations: string[] }}
@@ -120,6 +139,13 @@ export function verifyClean (input, options = {}) {
     if (hasExifSegment) {
       violations.push('EXIF segment present while allowOrientationOnly is false')
     }
+  }
+
+  for (const seg of report.segments) {
+    if (!seg.removable) continue
+    if (ALREADY_FLAGGED_SEGMENT_KINDS.has(seg.kind)) continue
+    if (seg.kind === 'APP0:JFIF' && report.leakFlags.includes('ghost-thumb')) continue
+    violations.push(`Removable metadata segment present: ${seg.kind}`)
   }
 
   return {
