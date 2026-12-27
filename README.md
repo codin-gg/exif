@@ -1,4 +1,12 @@
 # `@codin-gg/exif`
+[![ci](https://img.shields.io/github/actions/workflow/status/codin-gg/exif/ci.yml?style=flat-square&label=ci)](https://github.com/codin-gg/exif/actions/workflows/ci.yml)
+[![cd](https://img.shields.io/github/actions/workflow/status/codin-gg/exif/cd.yml?style=flat-square&label=cd)](https://github.com/codin-gg/exif/actions/workflows/cd.yml)
+[![dependencies](https://img.shields.io/badge/dependencies-0-blue.svg?style=flat-square&colorB=44CC11)](package.json)
+[![linter](https://img.shields.io/badge/style-neostandard-brightgreen.svg?style=flat-square)](https://github.com/neostandard/neostandard)
+[![coverage](https://img.shields.io/coverallsCoverage/github/codin-gg/exif?branch=main&style=flat-square)](https://coveralls.io/github/codin-gg/exif?branch=main)
+[![node](https://img.shields.io/badge/node-22%2B-blue.svg?style=flat-square)](https://nodejs.org/docs/latest-v22.x/api)
+[![version](https://img.shields.io/npm/v/%40codin-gg%2Fexif.svg?style=flat-square&colorB=007EC6)](https://www.npmjs.com/package/@codin-gg/exif)
+[![license](https://img.shields.io/badge/license-0BSD-blue.svg?style=flat-square&colorB=007EC6)](https://spdx.org/licenses/0BSD)
 
 Zero-dependency, isomorphic ES2026 binary image metadata inspector and lossless scrubber for **JPEG**, **PNG**, and **WebP** containers.
 
@@ -88,4 +96,4 @@ Computes the unsigned 32-bit IEEE 802.3 CRC32 checksum (`0xEDB88320`) using a pr
 
 ## License
 
-MIT
+[0BSD](./LICENSE)
