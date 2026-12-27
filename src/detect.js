@@ -1,6 +1,9 @@
 const AI_KEY_RE = /^(parameters|prompt|workflow|comment|description|dream)$/i
 const AI_VALUE_RE = /Steps:|ComfyUI|Negative prompt:/i
-const AI_XMP_RE = /stable\s*diffusion|stablediffusion|comfyui|midjourney|c2pa|trainedAlgorithmicMedia|automatic1111/i
+const AI_PROVENANCE_RE = /stable\s*diffusion|stablediffusion|comfyui|midjourney|c2pa|trainedAlgorithmicMedia|automatic1111|dall-?e|firefly|invokeai/i
+
+const ASCII_JUMB = [0x6A, 0x75, 0x6D, 0x62] // "jumb"
+const ASCII_C2PA = [0x63, 0x32, 0x70, 0x61] // "c2pa"
 
 /**
  * Normalize Uint8Array | ArrayBuffer (or view) into a Uint8Array without copying when possible.
@@ -68,7 +71,7 @@ export function detectFormat (input) {
  */
 export function checkAiPrompt (key, value) {
   if (key && AI_KEY_RE.test(key)) return true
-  if (value && AI_VALUE_RE.test(value)) return true
+  if (value && (AI_VALUE_RE.test(value) || AI_PROVENANCE_RE.test(value))) return true
   return false
 }
 
@@ -85,6 +88,42 @@ export function startsWithBytes (bytes, prefix, offset = 0) {
     if (bytes[offset + i] !== prefix[i]) return false
   }
   return true
+}
+
+/**
+ * Scan binary payload for a 4-byte ASCII signature (used for JUMBF / C2PA superboxes).
+ * @param {Uint8Array} bytes
+ * @param {number[]} needle4
+ * @returns {boolean}
+ */
+export function containsBytes4 (bytes, needle4) {
+  const first = needle4[0]
+  const limit = bytes.byteLength - 4
+  let idx = 0
+  while (idx <= limit) {
+    const found = bytes.indexOf(first, idx)
+    if (found === -1 || found > limit) return false
+    if (
+      bytes[found + 1] === needle4[1] &&
+      bytes[found + 2] === needle4[2] &&
+      bytes[found + 3] === needle4[3]
+    ) {
+      return true
+    }
+    idx = found + 1
+  }
+  return false
+}
+
+/**
+ * Detect C2PA / ISO 19566-5 JUMBF Content Credentials payload.
+ * @param {Uint8Array} bytes
+ * @returns {{ isJumbf: boolean, isC2pa: boolean }}
+ */
+export function detectJumbfC2pa (bytes) {
+  const isJumbf = containsBytes4(bytes, ASCII_JUMB)
+  const isC2pa = containsBytes4(bytes, ASCII_C2PA)
+  return { isJumbf: isJumbf || isC2pa, isC2pa }
 }
 
 /**
@@ -106,6 +145,22 @@ export function concatBytes (parts) {
   return out
 }
 
+function hasExifAiStrings (exif) {
+  if (!exif) return false
+  const candidates = [
+    exif.ifd0.ImageDescription,
+    exif.ifd0.Software,
+    exif.ifd0.XPComment,
+    exif.exifIfd.UserComment
+  ]
+  for (const val of candidates) {
+    if (typeof val === 'string' && (AI_VALUE_RE.test(val) || AI_PROVENANCE_RE.test(val))) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * Assemble a canonical ForensicReport with deterministic, deduplicated leakFlags.
  */
@@ -124,18 +179,22 @@ export function buildForensicReport ({
   hasGpsLeak = false,
   hasGhostThumbLeak = false,
   hasXmpLeak = false,
-  hasIptcLeak = false
+  hasIptcLeak = false,
+  hasTextLeak = false,
+  hasAiLeak = false
 }) {
   const leakFlags = []
   if (hasGpsLeak || Boolean(exif && exif.gps)) leakFlags.push('gps')
   if (hasGhostThumbLeak || thumbnail !== null) leakFlags.push('ghost-thumb')
   const hasAiText = textChunks.some((c) => c.isAiPrompt)
-  const hasAiXmp = xmp !== null && AI_XMP_RE.test(xmp)
-  if (hasAiText || hasAiXmp) leakFlags.push('ai-prompt')
+  const hasAiXmp = xmp !== null && (AI_VALUE_RE.test(xmp) || AI_PROVENANCE_RE.test(xmp))
+  if (hasAiLeak || hasAiText || hasAiXmp || hasExifAiStrings(exif)) {
+    leakFlags.push('ai-prompt')
+  }
   if (hasExifLeak) leakFlags.push('exif')
   if (hasXmpLeak || xmp !== null) leakFlags.push('xmp')
   if (hasIptcLeak) leakFlags.push('iptc')
-  if (textChunks.length > 0) leakFlags.push('text')
+  if (hasTextLeak || textChunks.length > 0) leakFlags.push('text')
   if (trailingData !== null) leakFlags.push('trailing')
 
   return {

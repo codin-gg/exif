@@ -21,18 +21,34 @@ const TYPE_SIZES = new Uint8Array([
 ])
 
 const IFD0_STRING_TAGS = new Map([
+  [0x010E, 'ImageDescription'],
   [0x010F, 'Make'],
   [0x0110, 'Model'],
   [0x0131, 'Software'],
   [0x0132, 'DateTime'],
   [0x013B, 'Artist'],
+  [0x013C, 'HostComputer'],
   [0x8298, 'Copyright']
+])
+
+const IFD0_XP_TAGS = new Map([
+  [0x9C9B, 'XPTitle'],
+  [0x9C9C, 'XPComment'],
+  [0x9C9D, 'XPAuthor'],
+  [0x9C9E, 'XPKeywords'],
+  [0x9C9F, 'XPSubject']
 ])
 
 const EXIF_STRING_TAGS = new Map([
   [0x9003, 'DateTimeOriginal'],
+  [0x9004, 'DateTimeDigitized'],
+  [0x9010, 'OffsetTime'],
+  [0x9011, 'OffsetTimeOriginal'],
+  [0xA420, 'ImageUniqueID'],
+  [0xA430, 'CameraOwnerName'],
   [0xA431, 'BodySerialNumber'],
-  [0xA434, 'LensModel']
+  [0xA434, 'LensModel'],
+  [0xA435, 'LensSerialNumber']
 ])
 
 const MAX_IFD_ENTRIES = 512
@@ -42,6 +58,11 @@ function decodeAscii (bytes) {
   const nul = bytes.indexOf(0)
   const slice = nul === -1 ? bytes : bytes.subarray(0, nul)
   return UTF8_DECODER.decode(slice).trim()
+}
+
+function decodeXpUtf16Le (bytes) {
+  const even = bytes.byteLength & 1 ? bytes.subarray(0, bytes.byteLength - 1) : bytes
+  return UTF16LE_DECODER.decode(even).replaceAll('\0', '').trim()
 }
 
 function decodeUserComment (bytes, type, littleEndian) {
@@ -104,6 +125,11 @@ function readRationalPair (view, type, offset, littleEndian) {
   return null
 }
 
+function readRationalNumber (view, entry, littleEndian) {
+  const pair = readRationalPair(view, entry.type, entry.valOffset, littleEndian)
+  return pair && pair[1] !== 0 ? pair[0] / pair[1] : null
+}
+
 function readRationalTriple (view, entry, littleEndian) {
   if ((entry.type !== 5 && entry.type !== 10) || entry.valCount < 3 || entry.valOffset < 0) {
     return null
@@ -156,6 +182,9 @@ function parseGpsIfd (bytes, view, entries, littleEndian) {
   let altitude = null
   let timeTriple = null
   let dateStamp = null
+  let direction = null
+  let speed = null
+  let hPositioningError = null
 
   for (const entry of entries) {
     if (entry.valOffset < 0 || entry.valCount === 0) continue
@@ -176,18 +205,23 @@ function parseGpsIfd (bytes, view, entries, littleEndian) {
       case 0x0005:
         altRef = view.getUint8(entry.valOffset)
         break
-      case 0x0006: {
-        const pair = readRationalPair(view, entry.type, entry.valOffset, littleEndian)
-        if (pair && pair[1] !== 0) {
-          altitude = pair[0] / pair[1]
-        }
+      case 0x0006:
+        altitude = readRationalNumber(view, entry, littleEndian)
         break
-      }
       case 0x0007:
         timeTriple = readRationalTriple(view, entry, littleEndian)
         break
+      case 0x000D:
+        speed = readRationalNumber(view, entry, littleEndian)
+        break
+      case 0x0011:
+        direction = readRationalNumber(view, entry, littleEndian)
+        break
       case 0x001D:
         dateStamp = decodeAscii(slice)
+        break
+      case 0x001F:
+        hPositioningError = readRationalNumber(view, entry, littleEndian)
         break
     }
   }
@@ -211,12 +245,18 @@ function parseGpsIfd (bytes, view, entries, littleEndian) {
     if (signedAlt === 0) signedAlt = 0
   }
 
-  return {
+  /** @type {import('./index.js').GpsInfo} */
+  const gpsOut = {
     lat,
     lon,
     altitude: signedAlt,
     timestamp: formatGpsTimestamp(dateStamp, timeTriple)
   }
+  if (direction !== null) gpsOut.direction = direction
+  if (speed !== null) gpsOut.speed = speed
+  if (hPositioningError !== null) gpsOut.hPositioningError = hPositioningError
+
+  return gpsOut
 }
 
 function readIfd (bytes, view, ifdOffset, littleEndian, visited) {
@@ -316,13 +356,18 @@ export function parseTiff (input, baseOffset = 0) {
     if (entry.tag !== 0x0112) {
       hasNonOrientationTag = true
     }
-    if (entry.valOffset < 0 || entry.valCount === 0) continue
+    if (entry.valOffset < 0 || entry.valCount === 0) {
+      if (entry.tag === 0x0112) hasNonOrientationTag = true
+      continue
+    }
 
     if (entry.tag === 0x0112) {
       const ori = readUintValue(view, entry.type, entry.valOffset, littleEndian)
-      if (ori !== null) {
+      if (ori !== null && ori >= 1 && ori <= 8) {
         ifd0.Orientation = ori
-        if (ori >= 1 && ori <= 8) orientation = /** @type {1|2|3|4|5|6|7|8} */ (ori)
+        orientation = /** @type {1|2|3|4|5|6|7|8} */ (ori)
+      } else {
+        hasNonOrientationTag = true
       }
     } else if (entry.tag === 0x8769) {
       const ptr = readUintValue(view, entry.type, entry.valOffset, littleEndian)
@@ -332,6 +377,10 @@ export function parseTiff (input, baseOffset = 0) {
       if (ptr !== null) gpsSubIfdOffset = ptr
     } else if (IFD0_STRING_TAGS.has(entry.tag)) {
       ifd0[IFD0_STRING_TAGS.get(entry.tag)] = decodeAscii(
+        bytes.subarray(entry.valOffset, entry.valOffset + entry.byteWidth)
+      )
+    } else if (IFD0_XP_TAGS.has(entry.tag)) {
+      ifd0[IFD0_XP_TAGS.get(entry.tag)] = decodeXpUtf16Le(
         bytes.subarray(entry.valOffset, entry.valOffset + entry.byteWidth)
       )
     }
