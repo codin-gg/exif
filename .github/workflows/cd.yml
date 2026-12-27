@@ -5,7 +5,6 @@ on:
     workflows: [ci]
     types: [completed]
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,8 +12,6 @@ permissions:
 
 jobs:
   npm:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
     uses: codin-gg/.github/.github/workflows/cd-npm.yml@main
     secrets: inherit
