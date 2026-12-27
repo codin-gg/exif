@@ -1,6 +1,5 @@
 node_modules/
 coverage/
 lcov.info
-TODO.md
 *.tgz
 .DS_Store
