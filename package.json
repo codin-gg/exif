@@ -1,6 +1,6 @@
 {
   "name": "@codin-gg/exif",
-  "version": "1.0.0",
+  "version": "0.0.0-draft.0",
   "description": "Zero-dependency isomorphic ES2026 binary image metadata inspector and lossless scrubber for JPEG, PNG, and WebP.",
   "license": "MIT",
   "author": "Ivo von Putzer Reibegg <ivo.putzer@gmail.com>",
@@ -8,6 +8,24 @@
     "type": "git",
     "url": "git+https://github.com/codin-gg/exif.git"
   },
+  "bugs": {
+    "url": "https://github.com/codin-gg/exif/issues"
+  },
+  "homepage": "https://github.com/codin-gg/exif#readme",
+  "keywords": [
+    "exif",
+    "metadata",
+    "privacy",
+    "scrub",
+    "strip",
+    "jpeg",
+    "png",
+    "webp",
+    "tiff",
+    "gps",
+    "xmp",
+    "icc"
+  ],
   "type": "module",
   "main": "./src/index.js",
   "exports": {
@@ -24,6 +42,8 @@
   "scripts": {
     "lint": "eslint",
     "test": "node --test",
+    "fuzz": "node --test test/fuzz.test.js",
+    "lcov": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info",
     "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=95"
   },
   "dependencies": {},
